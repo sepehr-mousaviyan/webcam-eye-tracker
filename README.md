@@ -1,0 +1,158 @@
+# webcam-eye-tracker
+
+Estimates where on the screen a person is looking, using an ordinary webcam.
+
+A browser page shows calibration dots and streams webcam frames to a local Python server. The server extracts gaze features from each frame (MediaPipe face landmarks plus the L2CS-Net gaze network), fits a per-person mapping from those features to screen position, then reports the gaze point live and saves everything with timestamps.
+
+Started 2026-12-07 as a clean rewrite of [Video_based_eye_tracking](https://github.com/sepehr-mousaviyan/Video_based_eye_tracking). Only the eye tracker was carried over; the Stroop task and emotion recognition were left out.
+
+## Quick start
+
+```bash
+git clone https://github.com/sepehr-mousaviyan/webcam-eye-tracker
+cd webcam-eye-tracker
+python -m venv .venv && source .venv/bin/activate    # Python 3.10+
+pip install -r requirements.txt
+python -m eye_tracker fetch-models                   # downloads the 96 MB gaze network once
+python -m eye_tracker check                          # loads the models and runs them once
+python -m eye_tracker serve                          # then open http://127.0.0.1:5000
+```
+
+Use Chrome, Edge or Firefox on the same machine. The page needs camera permission.
+
+No GPU? Add `--no-l2cs` to `serve` to run on face landmarks alone. That is much faster on a CPU (see Speed) and needs no model download.
+
+## What a session looks like
+
+1. **Setup.** Live camera preview next to what the tracker sees (eye contours, irises, gaze arrow). The start button unlocks once a face is found.
+2. **Calibration.** 13 dots, one at a time, plus 5 held-out validation dots mixed in at random. Each dot is shown for 0.9 s to let the eyes land, then frames are recorded for 1.1 s.
+3. **Result.** Error on the held-out dots and the cross-validated error, in pixels and as a share of the screen diagonal. If you entered the screen diagonal and viewing distance, also in degrees of visual angle. You can calibrate again.
+4. **Live tracking.** A dot follows the estimated gaze point. `D` hides the dot (to record without feedback), `M` drops a marker event, `Q` stops.
+5. **Saved.** Summary, a report image, and links to the data files.
+
+## Output
+
+Each session gets a folder `data/<date>-<time>_<label>_<id>/`:
+
+| File | Contents |
+| --- | --- |
+| `gaze.csv` | One row per frame: the final result (columns below) |
+| `frames/000123.jpg` | Raw webcam frames, unmirrored |
+| `frames.csv` | Frame index, client timestamp, server timestamp, phase |
+| `features.csv` | Raw per-frame features before calibration |
+| `events.jsonl` | Calibration targets (position, on/sample-start/sample-end times), markers, live start/stop |
+| `calibration.json` | Fitted weights and accuracy metrics, per target |
+| `summary.json` | Frame counts, face-found rate, live frame rate, calibration metrics |
+| `report.png` | Targets vs predictions, and the live gaze trace |
+| `meta.json` | Participant label, screen and viewport size, browser, model used |
+
+Main `gaze.csv` columns:
+
+| Column | Meaning |
+| --- | --- |
+| `frame_idx`, `t_ms` | Frame number; time the browser took the frame, epoch milliseconds on the client clock |
+| `phase` | `calibration` or `live` |
+| `face_found`, `blink` | 0/1. Gaze is empty when no face was found |
+| `gaze_x`, `gaze_y` | Gaze point as a fraction of the viewport (0,0 = top left). Not clipped, so off-screen estimates stay visible |
+| `gaze_x_px`, `gaze_y_px` | The same in CSS pixels |
+| `target_kind`, `target_idx`, `target_x_px`, `target_y_px`, `in_sample_window` | The calibration or validation dot on screen at that moment, if any |
+| `gaze_yaw`, `gaze_pitch` | L2CS-Net gaze direction, degrees, image frame |
+| `iris_*`, `look_h`, `look_v`, `head_*`, `blink_r`, `blink_l`, `face_*` | Landmark-based features (defined in `eye_tracker/features.py`) |
+
+Every timestamp, for frames and events alike, comes from the same browser clock, so aligning gaze to your own stimuli is a matter of logging stimulus times with `performance.timeOrigin + performance.now()` and posting them to `/api/sessions/<id>/events`.
+
+`data/` is git-ignored. It contains faces: do not commit it.
+
+## How it works
+
+**Features per frame** (`features.py`)
+
+- MediaPipe Face Landmarker gives 478 landmarks, eye blendshapes and a head transform. From these: iris position inside each eye, combined eye-look scores, head rotation and position, blink scores.
+- L2CS-Net (ResNet-50, Gaze360 weights) gives gaze yaw and pitch from the face crop. The network is rebuilt on torchvision here, so the upstream package and its extra face detector are not needed.
+
+**Calibration** (`calibration.py`)
+
+- Ridge regression from the feature vector to the dot position.
+- Regularisation strength is picked by leave-one-target-out cross-validation, so the reported CV error is for screen positions the model was not fitted on.
+- Samples with outlying cross-validated error (eyes still moving, half-blinks) are dropped and the fit repeated. Blink frames are excluded up front.
+- Validation dots are never used for fitting. Their error is the number to trust.
+
+**Data path** (`web/app.py`)
+
+- Calibration frames are stored on arrival and processed by a background worker while the dots are still being shown.
+- Live frames are sent one at a time; the browser waits for each answer before sending the next, so the server is never flooded and no frame is silently dropped.
+- Models are loaded once at startup.
+
+## Accuracy
+
+What to expect in general: appearance-based webcam tracking resolves which region of the screen is being looked at, not which word. Errors of a few degrees are normal, and it degrades with head movement, poor lighting, and glasses glare.
+
+What has been verified in this repository:
+
+- The gaze network matches the reference L2CS implementation: about 0.1° apart on the same face crop, and about 1° mean difference end to end on 25 real webcam frames (the remainder comes from using a different face detector for the crop).
+- The whole chain (upload, features, calibration, live prediction, export) is tested against known targets with a stand-in for the models, and recovers them to within 25 px on a 1600×900 viewport.
+- A full session was run in headless Chrome with a pre-recorded video as the webcam and the real models. Everything ran and saved correctly. The reported error was 395 px on a 1280×800 viewport, as it should be: a recording does not look at the dots, and the cross-validated metrics said so instead of flattering the fit.
+
+What has **not** been verified: accuracy on a live person. That needs someone at a webcam. The result screen gives you the held-out error for every session, so the first run answers it.
+
+## Speed
+
+Measured on a 2-core cloud CPU with no GPU, 640×480 frames:
+
+| Mode | Live rate | Wait after calibration |
+| --- | --- | --- |
+| L2CS-Net + landmarks (default) | 3 to 4 frames/s | 30 to 50 s |
+| Landmarks only (`--no-l2cs`) | 30 frames/s (camera limit) | none |
+
+The gaze network uses CUDA or Apple MPS automatically when available (`--device` overrides); GPU timings were not measured.
+
+## Configuration
+
+Defaults are in `eye_tracker/config.py`. Override any of them with a JSON file:
+
+```bash
+python -m eye_tracker serve --config my_config.json
+```
+
+```json
+{
+  "calibration_fps": 10,
+  "settle_ms": 900,
+  "sample_ms": 1100,
+  "save_live_frames": false,
+  "calibration_points": [[0.1, 0.1], [0.5, 0.1], [0.9, 0.1], [0.1, 0.5], [0.5, 0.5], [0.9, 0.5], [0.1, 0.9], [0.5, 0.9], [0.9, 0.9]]
+}
+```
+
+Environment variables `EYE_TRACKER_DATA` and `EYE_TRACKER_MODELS` move the data and model folders.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `python -m eye_tracker fetch-models` | Download and checksum the model files |
+| `python -m eye_tracker check [--image face.jpg]` | Load the models and run them once |
+| `python -m eye_tracker serve [--port 5000] [--no-l2cs] [--device cuda]` | Start the web app |
+| `python -m eye_tracker process data/<session> [--recompute]` | Rebuild features, calibration and `gaze.csv` from stored frames |
+
+## Tests
+
+```bash
+pytest                                                    # no camera or model download needed
+EYE_TRACKER_TEST_IMAGE=/path/to/face.jpg pytest           # also runs the real models on that photo
+```
+
+## Limits and TODO
+
+- TODO: measure accuracy on real people (several participants, with and without glasses) and record it here.
+- TODO: the mapping assumes the head stays roughly where it was during calibration. Head pose is a regressor, but there is no explicit 3D head-movement compensation.
+- TODO: no fixation or saccade detection; `gaze.csv` is raw per-frame estimates. The on-screen dot is smoothed, the saved data is not.
+- TODO: camera latency is not measured. `t_ms` is when the browser read the frame, which is typically tens of milliseconds after the light hit the sensor.
+- Coordinates are relative to the browser viewport. Keep the page fullscreen and do not resize it mid-session; a resize during calibration is detected and rejected.
+- The server is Flask's built-in one, bound to localhost. It is a single-user lab tool, not something to expose on a network.
+- MediaPipe prints `INFO:` and `W0000` lines at startup; they are harmless.
+
+## Credits
+
+- [MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker) (Apache-2.0). The model file is included in `models/`.
+- [L2CS-Net](https://github.com/Ahmednull/L2CS-Net): Abdelrahman, Hempel, Khalifa, Al-Hamadi, "L2CS-Net: Fine-Grained Gaze Estimation in Unconstrained Environments" (MIT). Weights are downloaded by `fetch-models`.

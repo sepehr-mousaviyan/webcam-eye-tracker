@@ -1,0 +1,14 @@
+# recordings contain faces: never commit them
+data/
+# large weights are downloaded by `python -m eye_tracker fetch-models`
+models/*.pkl
+models/*.part
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+.DS_Store
