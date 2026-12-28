@@ -1,5 +1,7 @@
 # webcam-eye-tracker
 
+[![tests](https://github.com/sepehr-mousaviyan/webcam-eye-tracker/actions/workflows/tests.yml/badge.svg)](https://github.com/sepehr-mousaviyan/webcam-eye-tracker/actions/workflows/tests.yml)
+
 Estimates where on the screen a person is looking, using an ordinary webcam.
 
 A browser page shows calibration dots and streams webcam frames to a local Python server. The server extracts gaze features from each frame (MediaPipe face landmarks plus the L2CS-Net gaze network), fits a per-person mapping from those features to screen position, then reports the gaze point live and saves everything with timestamps.
@@ -19,6 +21,10 @@ python -m eye_tracker serve                          # then open http://127.0.0.
 ```
 
 Use Chrome, Edge or Firefox on the same machine. The page needs camera permission.
+
+On a headless Linux box MediaPipe also needs the EGL libraries: `sudo apt install libegl1 libgles2`. Desktop Linux, macOS and Windows already have them.
+
+If `fetch-models` cannot download, copy `L2CSNet_gaze360.pkl` into `models/` yourself; `check` verifies its checksum.
 
 No GPU? Add `--no-l2cs` to `serve` to run on face landmarks alone. That is much faster on a CPU (see Speed) and needs no model download.
 
@@ -150,7 +156,8 @@ EYE_TRACKER_TEST_IMAGE=/path/to/face.jpg pytest           # also runs the real m
 - TODO: camera latency is not measured. `t_ms` is when the browser read the frame, which is typically tens of milliseconds after the light hit the sensor.
 - Coordinates are relative to the browser viewport. Keep the page fullscreen and do not resize it mid-session; a resize during calibration is detected and rejected.
 - The server is Flask's built-in one, bound to localhost. It is a single-user lab tool, not something to expose on a network.
-- MediaPipe prints `INFO:` and `W0000` lines at startup; they are harmless.
+- MediaPipe prints `INFO:`, `W0000` and an `E0000 ... Failed to register engine` line at startup; they are harmless.
+- TODO: pick a license and add a `LICENSE` file.
 
 ## Credits
 
