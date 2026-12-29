@@ -1,10 +1,24 @@
 # webcam-eye-tracker
 
+[![tests](https://github.com/sepehr-mousaviyan/webcam-eye-tracker/actions/workflows/tests.yml/badge.svg)](https://github.com/sepehr-mousaviyan/webcam-eye-tracker/actions/workflows/tests.yml)
+
 Estimates where on the screen a person is looking, using an ordinary webcam.
 
 A browser page shows calibration dots and streams webcam frames to a local Python server. The server extracts gaze features from each frame (MediaPipe face landmarks plus the L2CS-Net gaze network), fits a per-person mapping from those features to screen position, then reports the gaze point live and saves everything with timestamps.
 
 Started 2026-12-07 as a clean rewrite of [Video_based_eye_tracking](https://github.com/sepehr-mousaviyan/Video_based_eye_tracking). Only the eye tracker was carried over; the Stroop task and emotion recognition were left out.
+
+## Online version (no install)
+
+`docs/` holds a version that runs entirely in the browser: MediaPipe Face Landmarker (WebAssembly) for the landmark features and the same ridge calibration, ported to JavaScript. Webcam frames never leave the page. It is meant to be served by GitHub Pages at https://sepehr-mousaviyan.github.io/webcam-eye-tracker/.
+
+Same session as below (setup, 13 calibration dots plus 5 held-out dots, live dot), and a CSV download at the end. Differences from the Python app:
+
+- Landmark features only, like `serve --no-l2cs`. TODO: L2CS-Net in the browser via ONNX Runtime Web (the 96 MB network needs quantizing first).
+- Nothing is saved unless you press Download CSV.
+- Run it locally with `python -m http.server -d docs` and open http://127.0.0.1:8000 (the camera needs localhost or https).
+
+The JavaScript features and calibration match the Python ones to within 1e-6 on real frames (`tests/js/` covers the calibration).
 
 ## Quick start
 
@@ -19,6 +33,10 @@ python -m eye_tracker serve                          # then open http://127.0.0.
 ```
 
 Use Chrome, Edge or Firefox on the same machine. The page needs camera permission.
+
+On a headless Linux box MediaPipe also needs the EGL libraries: `sudo apt install libegl1 libgles2`. Desktop Linux, macOS and Windows already have them.
+
+If `fetch-models` cannot download, copy `L2CSNet_gaze360.pkl` into `models/` yourself; `check` verifies its checksum.
 
 No GPU? Add `--no-l2cs` to `serve` to run on face landmarks alone. That is much faster on a CPU (see Speed) and needs no model download.
 
@@ -150,7 +168,8 @@ EYE_TRACKER_TEST_IMAGE=/path/to/face.jpg pytest           # also runs the real m
 - TODO: camera latency is not measured. `t_ms` is when the browser read the frame, which is typically tens of milliseconds after the light hit the sensor.
 - Coordinates are relative to the browser viewport. Keep the page fullscreen and do not resize it mid-session; a resize during calibration is detected and rejected.
 - The server is Flask's built-in one, bound to localhost. It is a single-user lab tool, not something to expose on a network.
-- MediaPipe prints `INFO:` and `W0000` lines at startup; they are harmless.
+- MediaPipe prints `INFO:`, `W0000` and an `E0000 ... Failed to register engine` line at startup; they are harmless.
+- TODO: pick a license and add a `LICENSE` file.
 
 ## Credits
 

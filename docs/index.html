@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Webcam eye tracker</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <video id="video" class="offscreen" autoplay playsinline muted></video>
+
+  <main id="screen-setup" class="screen panel">
+    <h1>Webcam eye tracker</h1>
+    <p class="muted">Finds where on the screen you are looking. Everything runs in this browser tab: no video or data leaves your computer.
+      Source: <a href="https://github.com/sepehr-mousaviyan/webcam-eye-tracker">github.com/sepehr-mousaviyan/webcam-eye-tracker</a></p>
+    <canvas id="preview"></canvas>
+    <p id="setup-status" class="status">Loading…</p>
+    <p class="muted">Sit centred, about an arm's length from the screen, face evenly lit. Keep your head still during calibration and follow each dot with your eyes (18 dots, about 40 s).</p>
+    <button id="btn-start" disabled>Start calibration</button>
+  </main>
+
+  <main id="screen-calibration" class="screen stage" hidden>
+    <div id="target" hidden><span></span></div>
+    <p id="calibration-hint" class="hint">Look at each dot until it disappears.</p>
+  </main>
+
+  <main id="screen-result" class="screen panel" hidden>
+    <h1>Calibration</h1>
+    <p id="result-status" class="status"></p>
+    <div id="result-body"></div>
+    <div class="buttons">
+      <button id="btn-live" disabled>Start tracking</button>
+      <button id="btn-recalibrate" class="secondary">Calibrate again</button>
+      <button id="btn-download" class="secondary" hidden>Download CSV</button>
+    </div>
+  </main>
+
+  <main id="screen-live" class="screen stage" hidden>
+    <div id="gaze-dot" hidden></div>
+    <div id="hud"><span id="hud-text">starting…</span><button id="btn-stop">Stop (Q)</button></div>
+    <p class="hint">D: show/hide dot · Q or Esc: stop</p>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

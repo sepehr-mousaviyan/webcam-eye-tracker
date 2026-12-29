@@ -12,3 +12,6 @@ __pycache__/
 .venv/
 venv/
 .DS_Store
+
+# local copy of MediaPipe for offline tests (docs/app.js ?vendor)
+docs/vendor/
