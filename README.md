@@ -17,6 +17,8 @@ Two modes, picked on the setup page:
 - **Head fixed** (chin rest): the same session as the Python app below (13 calibration dots plus 5 held-out dots), ridge regression from landmark features to the screen. Most accurate while the head does not move.
 - **Head free**: models the geometry instead of regressing it. The eye position (3D, from the iris and MediaPipe's head transform) and the gaze direction (head rotation times eye-in-head angles from the iris and eye-look scores) give a ray; it meets the screen plane, and an affine map turns that point into pixels. Calibration is the 3×3 grid in three head positions (centred, left, right and closer), and the 5 held-out dots come from a fourth, free position, so the reported error is for a head position the fit never saw. Ten parameters, fitted by Levenberg-Marquardt. Entering the screen diagonal gives it the right px/cm to start from. On simulated head movement (`tests/js/headfree.test.mjs`) it keeps a 36 px error on new head poses where the head-fixed regression reaches 121 px. TODO: measure on real people.
 
+After calibrating you can download a CSV (gaze per frame) or a session log (JSON: raw per-frame features, dot positions and timings, fitted models; no images). `node tools/replay.mjs <log>.json` refits both modes from a log and reports held-out error per dot and per left-out head position, so a real session can be debugged offline. In live tracking, G shows head pose, 3D eye position and eye-in-head angles.
+
 A CSV download is available at the end. Differences from the Python app:
 
 - Landmark features only, like `serve --no-l2cs`. TODO: L2CS-Net in the browser via ONNX Runtime Web (the 96 MB network needs quantizing first).

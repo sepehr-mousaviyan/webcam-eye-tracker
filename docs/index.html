@@ -16,14 +16,20 @@
       Source: <a href="https://github.com/sepehr-mousaviyan/webcam-eye-tracker">github.com/sepehr-mousaviyan/webcam-eye-tracker</a></p>
     <canvas id="preview"></canvas>
     <p id="setup-status" class="status">Loading…</p>
-    <fieldset class="mode">
-      <legend>Mode</legend>
-      <label><input type="radio" name="mode" value="fixed" checked> Head fixed (chin rest). Most accurate while the head stays still. 18 dots, about 40 s.</label>
-      <label><input type="radio" name="mode" value="free"> Head free. Keeps working when you move. You calibrate in three head positions, then a fourth checks accuracy. 32 dots, about 80 s.</label>
-      <label class="inline">Screen diagonal, inches (optional, helps head-free) <input id="diagonal" type="number" min="5" max="100" step="0.1"></label>
-    </fieldset>
     <p class="muted">Sit about an arm's length from the screen, face evenly lit, and follow each dot with your eyes.</p>
-    <button id="btn-start" disabled>Start calibration</button>
+    <div class="modes">
+      <div class="mode-card">
+        <h2>Head fixed</h2>
+        <p>Chin rest or a very still head. 18 dots, about 40 s.</p>
+        <button id="btn-fixed" disabled>Calibrate: head fixed</button>
+      </div>
+      <div class="mode-card">
+        <h2>Head free</h2>
+        <p>Keeps working when you move. You calibrate in three head positions, then a fourth checks accuracy. 32 dots, about 80 s.</p>
+        <label>Screen diagonal, inches (optional) <input id="diagonal" type="number" min="5" max="100" step="0.1"></label>
+        <button id="btn-free" disabled>Calibrate: head free</button>
+      </div>
+    </div>
   </main>
 
   <main id="screen-calibration" class="screen stage" hidden>
@@ -32,20 +38,22 @@
   </main>
 
   <main id="screen-result" class="screen panel" hidden>
-    <h1>Calibration</h1>
+    <h1>Calibration <small id="result-mode"></small></h1>
     <p id="result-status" class="status"></p>
     <div id="result-body"></div>
     <div class="buttons">
       <button id="btn-live" disabled>Start tracking</button>
       <button id="btn-recalibrate" class="secondary">Calibrate again</button>
       <button id="btn-download" class="secondary" hidden>Download CSV</button>
+      <button id="btn-log" class="secondary" hidden>Download session log</button>
     </div>
   </main>
 
   <main id="screen-live" class="screen stage" hidden>
     <div id="gaze-dot" hidden></div>
     <div id="hud"><span id="hud-text">starting…</span><button id="btn-stop">Stop (Q)</button></div>
-    <p class="hint">D: show/hide dot · Q or Esc: stop</p>
+    <pre id="debug" hidden></pre>
+    <p class="hint">D: show/hide dot · G: debug numbers · Q or Esc: stop</p>
   </main>
 
   <script type="module" src="app.js"></script>

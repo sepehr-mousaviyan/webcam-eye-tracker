@@ -1,6 +1,6 @@
 // In-browser webcam eye tracker: MediaPipe Face Landmarker -> features -> per-user ridge calibration.
 // Frames never leave the browser.
-import { FEATURES, evaluate, evaluateGeometric, fitCalibration, fitGeometric, geoFeatures, landmarkFeatures, predict, predictGeometric } from './tracker.js';
+import { FEATURES, evaluate, evaluateGeometric, eyeAngles, fitCalibration, fitGeometric, geoFeatures, landmarkFeatures, predict, predictGeometric } from './tracker.js';
 
 const MP_VERSION = '1.5.0';
 const local = new URLSearchParams(location.search).has('vendor'); // tests: serve MediaPipe from ./vendor/
@@ -25,7 +25,7 @@ const FREE_CHECK = 'Last round: sit however feels natural. These dots only measu
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => performance.timeOrigin + performance.now();
-const state = { landmarker: null, onFrame: null, faceRun: 0, model: null, log: [], phase: 'setup', showDot: true };
+const state = { landmarker: null, onFrame: null, model: null, log: [], phase: 'setup', mode: 'fixed', showDot: true, debug: false, calibrations: [] };
 window.tracker = state;
 
 function show(name) {
@@ -76,8 +76,8 @@ function frameLoop() {
   requestAnimationFrame(tick);
 }
 
-function logRow(t, f, gaze = null, target = null) {
-  state.log.push({ t, phase: state.phase, mode: state.mode, f, gaze, target });
+function logRow(t, f, gaze = null, target = null, g = null) {
+  state.log.push({ t, phase: state.phase, mode: state.mode, f, gaze, target, g });
 }
 
 // ---- 1. setup ------------------------------------------------------------------------------
@@ -106,7 +106,7 @@ function setup() {
     good = f ? good + 1 : 0;
     if (f) status($('setup-status'), f.blink > BLINK ? 'Face found (eyes closed)' : 'Face found', 'good');
     else status($('setup-status'), 'No face found. Check lighting and that your whole face is in view.', 'bad');
-    $('btn-start').disabled = good < 10;
+    $('btn-fixed').disabled = $('btn-free').disabled = good < 10;
   };
 }
 
@@ -129,8 +129,8 @@ function sequence() {
     items: shuffle([...CALIBRATION.map((p, i) => ({ kind: 'calibration', id: i, p })), ...VALIDATION.map((p, i) => ({ kind: 'validation', id: 1000 + i, p }))]) }];
 }
 
-async function calibrate() {
-  state.mode = document.querySelector('input[name=mode]:checked').value;
+async function calibrate(mode) {
+  state.mode = mode;
   show('calibration');
   state.phase = 'calibration';
   await enterFullscreen();
@@ -138,7 +138,7 @@ async function calibrate() {
   const samples = [];
   let current = null;
   state.onFrame = (t, f, lm, g) => {
-    logRow(t, f, null, current);
+    logRow(t, f, null, current, g);
     if (current && f && f.blink <= BLINK) samples.push({ ...current, x: FEATURES.map((k) => f[k]), g });
   };
   const dot = $('target');
@@ -171,7 +171,9 @@ async function finishCalibration(samples, screen) {
   $('target').hidden = true;
   state.onFrame = null;
   show('result');
+  $('result-mode').textContent = state.mode === 'free' ? 'head free' : 'head fixed';
   $('btn-live').disabled = true;
+  $('btn-log').hidden = false;
   $('result-body').innerHTML = '';
   if (innerWidth !== screen[0] || innerHeight !== screen[1]) {
     status($('result-status'), 'The window size changed during calibration. Calibrate again.', 'bad');
@@ -183,7 +185,7 @@ async function finishCalibration(samples, screen) {
     if (free) {
       const diagonal = parseFloat($('diagonal').value);
       const pxPerCm = diagonal > 0 ? Math.hypot(window.screen.width, window.screen.height) / (diagonal * 2.54) : 40;
-      state.model = fitGeometric(cal.map((s) => s.g), cal.map((s) => s.p), cal.map((s) => s.id), screen, pxPerCm);
+      state.model = fitGeometric(cal.map((s) => s.g), cal.map((s) => s.p), cal.map((s) => s.id), screen, pxPerCm, diagonal > 0);
     } else {
       state.model = fitCalibration(cal.map((s) => s.x), cal.map((s) => s.p), cal.map((s) => s.id), screen);
     }
@@ -199,6 +201,7 @@ async function finishCalibration(samples, screen) {
   const headline = heldOut ?? fitPx;
   const share = (100 * headline) / Math.hypot(...screen);
   state.result = { mode: state.mode, heldOutPx: heldOut, fitPx, sharePct: share, nSamples: state.model.nSamples };
+  state.calibrations.push({ ...state.result, model: state.model, screen });
   status($('result-status'), `Typical error ${headline.toFixed(0)} px, ${share.toFixed(1)}% of the screen diagonal.` +
     (share >= 12 ? ` That is coarse: improve lighting, sit closer${free ? '' : ', keep your head still'}, then calibrate again.` : ''),
   share < 6 ? 'good' : share < 12 ? '' : 'bad');
@@ -219,8 +222,9 @@ async function live() {
   state.live = true;
   state.onFrame = (t, f, lm, geo) => {
     const g = !f ? null : state.mode === 'free' ? predictGeometric(state.model, geo) : predict(state.model, FEATURES.map((k) => f[k]));
-    logRow(t, f, g);
+    logRow(t, f, g, null, geo);
     n++;
+    if (state.debug) $('debug').textContent = debugText(f, geo, g);
     if (g && f.blink <= BLINK) {
       sx = sx == null ? g[0] : 0.6 * sx + 0.4 * g[0]; // display smoothing only; the log is raw
       sy = sy == null ? g[1] : 0.6 * sy + 0.4 * g[1];
@@ -239,12 +243,56 @@ async function live() {
   $('btn-download').hidden = false;
 }
 
+function debugText(f, geo, g) {
+  if (!f) return 'no face';
+  const r = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d) : '-');
+  const lines = [
+    `head yaw ${r(f.head_yaw)}  pitch ${r(f.head_pitch)}  roll ${r(f.head_roll)} deg`,
+    `eye at x ${r(geo.E[0])}  y ${r(geo.E[1])}  z ${r(geo.E[2])} cm`,
+    `iris u ${r(geo.u, 3)}  v ${r(geo.v, 3)}  lid ${r(geo.lid, 3)}  look ${r(geo.lookH, 2)} ${r(geo.lookV, 2)}`,
+  ];
+  if (state.mode === 'free') {
+    const [th, ph] = eyeAngles(state.model.p, geo).map((a) => (a * 180) / Math.PI);
+    lines.push(`eye-in-head ${r(th)} ${r(ph)} deg`);
+  }
+  if (g) lines.push(`gaze ${r(g[0] * innerWidth, 0)} ${r(g[1] * innerHeight, 0)} px`);
+  return lines.join('\n');
+}
+
 document.addEventListener('keydown', (e) => {
   if (state.phase !== 'live') return;
   const k = e.key.toLowerCase();
   if (k === 'q' || k === 'escape') state.live = false;
   if (k === 'd') state.showDot = !state.showDot;
+  if (k === 'g') $('debug').hidden = !(state.debug = !state.debug);
 });
+
+function save(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name;
+  a.click();
+}
+const stamp = () => new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+
+// Everything needed to refit both modes offline (tools/replay.mjs): raw per-frame features,
+// dot positions and timing, and the fitted models. No images.
+function downloadLog() {
+  const round = (v) => (typeof v === 'number' ? +v.toPrecision(6) : v);
+  const rows = state.log.map((r) => ({
+    t: +r.t.toFixed(1), phase: r.phase, mode: r.mode,
+    target: r.target && { kind: r.target.kind, id: r.target.id, p: r.target.p },
+    f: r.f && Object.fromEntries(Object.entries(r.f).map(([k, v]) => [k, round(v)])),
+    g: r.g && { E: r.g.E.map(round), R: r.g.R.map((row) => row.map(round)), u: round(r.g.u), v: round(r.g.v), lookH: round(r.g.lookH), lookV: round(r.g.lookV), lid: round(r.g.lid), blink: round(r.g.blink) },
+    gaze: r.gaze && r.gaze.map(round),
+  }));
+  const meta = {
+    version: 1, created: new Date().toISOString(), viewport: [innerWidth, innerHeight], screen: [window.screen.width, window.screen.height],
+    dpr: devicePixelRatio, diagonal_in: parseFloat($('diagonal').value) || null, userAgent: navigator.userAgent,
+    video: [$('video').videoWidth, $('video').videoHeight], calibrations: state.calibrations,
+  };
+  save(`eye-tracker-log-${stamp()}.json`, JSON.stringify({ meta, rows }), 'application/json');
+}
 
 function download() {
   const w = state.model?.screen?.[0] ?? innerWidth, h = state.model?.screen?.[1] ?? innerHeight;
@@ -253,14 +301,13 @@ function download() {
   const rows = state.log.map((r) => [r.t.toFixed(1), r.mode, r.phase, r.f ? 1 : 0, r.f ? +(r.f.blink > BLINK) : '',
     cell(r.gaze?.[0]), cell(r.gaze?.[1]), cell(r.gaze && r.gaze[0] * w), cell(r.gaze && r.gaze[1] * h),
     cell(r.target && r.target.p[0] * w), cell(r.target && r.target.p[1] * h), ...FEATURES.map((k) => cell(r.f?.[k]))].join(','));
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([[head.join(','), ...rows].join('\n')], { type: 'text/csv' }));
-  a.download = `gaze-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.csv`;
-  a.click();
+  save(`gaze-${stamp()}.csv`, [head.join(','), ...rows].join('\n'), 'text/csv');
 }
 
-$('btn-start').addEventListener('click', calibrate);
-$('btn-recalibrate').addEventListener('click', calibrate);
+$('btn-fixed').addEventListener('click', () => calibrate('fixed'));
+$('btn-free').addEventListener('click', () => calibrate('free'));
+$('btn-recalibrate').addEventListener('click', () => calibrate(state.mode));
+$('btn-log').addEventListener('click', downloadLog);
 $('btn-live').addEventListener('click', live);
 $('btn-stop').addEventListener('click', () => { state.live = false; });
 $('btn-download').addEventListener('click', download);

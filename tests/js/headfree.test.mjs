@@ -30,7 +30,7 @@ function observe(pose, fx, fy) {
   const u = 0.5 + 0.22 * Math.sin(th) + 0.02 * Math.sin(pose.yaw * rad) + 0.004 * gauss();
   const v = 0.12 * Math.sin(ph) + 0.004 * gauss();
   const matrix = [R[0][0], R[0][1], R[0][2], pose.t[0], R[1][0], R[1][1], R[1][2], pose.t[1], R[2][0], R[2][1], R[2][2], pose.t[2], 0, 0, 0, 1];
-  const geo = { E, R, u, v, lookH: 1.5 * th + 0.05 * gauss(), lookV: 1.2 * ph + 0.05 * gauss(), blink: 0 };
+  const geo = { E, R, u, v, lookH: 1.5 * th + 0.05 * gauss(), lookV: 1.2 * ph + 0.05 * gauss(), lid: 0.3 + 0.25 * Math.sin(ph) + 0.01 * gauss(), blink: 0 };
   const hp = headPose([[R[0][0], R[0][1], R[0][2], pose.t[0]], [R[1][0], R[1][1], R[1][2], pose.t[1]], [R[2][0], R[2][1], R[2][2], pose.t[2]]]);
   const flat = [u, 0, u, 0, geo.lookH, geo.lookV, hp.head_yaw, hp.head_pitch, hp.head_roll, hp.head_tx, hp.head_ty, hp.head_tz];
   flat[1] = flat[3] = v;
