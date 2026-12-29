@@ -134,3 +134,128 @@ export function evaluate(model, x, y, screen) {
   if (!x.length) return null;
   return mean(x.map((row, i) => errPx(predict(model, row), y[i], screen)));
 }
+
+// ---- head-free mode: 3D gaze ray -> screen plane ---------------------------------------------
+// Camera frame as MediaPipe reports it (OpenGL: x right, y up, face at negative z, cm). The eye
+// sits at E; the gaze leaves it along R * d(theta, phi), where R is the head rotation and theta/phi
+// are eye-in-head angles from the iris position. The ray meets the screen plane (z = 0, the camera
+// sits in it) at P, and an affine map takes P (cm) to screen pixels. Head translation and rotation
+// enter through E and R, so the fitted mapping holds when the head moves.
+
+const FOCAL_FOVY = 63; // MediaPipe's face geometry camera
+
+export function geoFeatures(landmarks, blend, matrix, w, h) {
+  const m = matrixRows(matrix);
+  const n = [0, 1, 2].map((c) => Math.hypot(m[0][c], m[1][c], m[2][c]) || 1);
+  const R = [0, 1, 2].map((i) => [0, 1, 2].map((j) => m[i][j] / n[j]));
+  const f = h / 2 / Math.tan((FOCAL_FOVY / 2) * Math.PI / 180);
+  const depth = Math.abs(m[2][3]);
+  const ix = ((landmarks[R_IRIS].x + landmarks[L_IRIS].x) / 2) * w, iy = ((landmarks[R_IRIS].y + landmarks[L_IRIS].y) / 2) * h;
+  const base = landmarkFeatures(landmarks, blend, matrix, w, h);
+  return {
+    E: [((ix - w / 2) / f) * depth, (-(iy - h / 2) / f) * depth, m[2][3]],
+    R,
+    u: (base.iris_r_u + base.iris_l_u) / 2,
+    v: (base.iris_r_v + base.iris_l_v) / 2,
+    lookH: base.look_h,
+    lookV: base.look_v,
+    blink: base.blink,
+  };
+}
+
+// p: [h0, h1, h2, v0, v1, v2, ax, ay, cx, cy]. Returns screen pixels.
+function project(p, g) {
+  const th = p[0] * g.u + p[1] * g.lookH + p[2];
+  const ph = p[3] * g.v + p[4] * g.lookV + p[5];
+  const d = [Math.sin(th) * Math.cos(ph), Math.sin(ph), Math.cos(th) * Math.cos(ph)];
+  const r = g.R.map((row) => row[0] * d[0] + row[1] * d[1] + row[2] * d[2]);
+  const s = r[2] > 1e-3 ? -g.E[2] / r[2] : 1e3;
+  return [p[6] * (g.E[0] + s * r[0]) + p[8], p[7] * (g.E[1] + s * r[1]) + p[9]];
+}
+
+function lstsq(rows, rhs) {
+  const k = rows[0].length;
+  const a = Array.from({ length: k }, (_, i) => Array.from({ length: k }, (_, j) => rows.reduce((s, r) => s + r[i] * r[j], 0) + (i === j ? 1e-9 : 0)));
+  const b = Array.from({ length: k }, (_, i) => [rows.reduce((s, r, n) => s + r[i] * rhs[n], 0)]);
+  return solve(a, b).map((v) => v[0]);
+}
+
+// Levenberg-Marquardt on pixel residuals plus a soft prior on the cm -> px scale.
+function levenberg(p, gs, ys, prior) {
+  const res = (q) => {
+    const out = [];
+    gs.forEach((g, i) => { const s = project(q, g); out.push(s[0] - ys[i][0], s[1] - ys[i][1]); });
+    out.push(prior.w * (q[6] - prior.ax), prior.w * (q[7] - prior.ay));
+    return out;
+  };
+  let r = res(p), cost = r.reduce((s, v) => s + v * v, 0), lam = 1e-3;
+  for (let it = 0; it < 100; it++) {
+    const J = p.map((_, k) => {
+      const q = [...p];
+      const step = 1e-6 * Math.max(1, Math.abs(p[k]));
+      q[k] += step;
+      return res(q).map((v, i) => (v - r[i]) / step);
+    });
+    const A = J.map((ji) => J.map((jj) => ji.reduce((s, v, i) => s + v * jj[i], 0)));
+    const b = J.map((ji) => [-ji.reduce((s, v, i) => s + v * r[i], 0)]);
+    let improved = false;
+    for (let tries = 0; tries < 10 && !improved; tries++) {
+      const delta = solve(A.map((row, i) => row.map((v, j) => v + (i === j ? lam * (A[i][i] || 1) : 0))), b).map((v) => v[0]);
+      const q = p.map((v, k) => v + delta[k]);
+      const rq = res(q), cq = rq.reduce((s, v) => s + v * v, 0);
+      if (Number.isFinite(cq) && cq < cost) {
+        const rel = (cost - cq) / cost;
+        [p, r, cost, lam, improved] = [q, rq, cq, lam / 3, true];
+        if (rel < 1e-9) return p;
+      } else lam *= 4;
+    }
+    if (!improved) break;
+  }
+  return p;
+}
+
+// gs: geoFeatures per sample, y: [[fx, fy]] viewport fractions, screen: [w, h] px, pxPerCm: px per cm guess.
+export function fitGeometric(gs, y, groups, screen, pxPerCm = 40) {
+  const nTargets = new Set(groups).size;
+  if (nTargets < 5) throw new Error(`need samples from at least 5 targets, got ${nTargets}`);
+  const ys = y.map((t) => [t[0] * screen[0], t[1] * screen[1]]);
+  // Screen right is the camera's -x and screen down its -y (camera above the screen, facing the user).
+  const ax = -pxPerCm, ay = -pxPerCm;
+  // Linear start: small angles, head direction from R's third column.
+  const init = (axis) => {
+    const a = axis ? ay : ax;
+    const rows = [], rhs = [];
+    gs.forEach((g, i) => {
+      const D = Math.abs(g.E[2]);
+      const head = g.R[axis][2] / g.R[2][2];
+      const [f1, f2] = axis ? [g.v, g.lookV] : [g.u, g.lookH];
+      rows.push([a * D * f1, a * D * f2, a * D, 1]);
+      rhs.push(ys[i][axis] - a * (g.E[axis] + D * head));
+    });
+    return lstsq(rows, rhs);
+  };
+  const [h0, h1, h2, cx] = init(0), [v0, v1, v2, cy] = init(1);
+  const prior = { ax, ay, w: 50 / (0.5 * pxPerCm) }; // scale may drift ~50% before costing a 50 px residual
+  let p = levenberg([h0, h1, h2, v0, v1, v2, ax, ay, cx, cy], gs, ys, prior);
+  // One outlier pass, as in the head-fixed fit.
+  const err = gs.map((g, i) => errPx(project(p, g).map((v, k) => v / screen[k]), y[i], screen));
+  const med = median(err), mad = median(err.map((e) => Math.abs(e - med))) || 1e-9;
+  const keep = err.map((e) => e <= med + 4 * 1.4826 * mad);
+  let nDropped = 0;
+  if (keep.filter(Boolean).length >= 0.75 * gs.length && keep.some((k) => !k)) {
+    nDropped = keep.filter((k) => !k).length;
+    p = levenberg(p, gs.filter((_, i) => keep[i]), ys.filter((_, i) => keep[i]), prior);
+  }
+  const fit = gs.map((g, i) => errPx(project(p, g).map((v, k) => v / screen[k]), y[i], screen)).filter((_, i) => keep[i]);
+  return { type: 'geometric', p, screen, fitErrorPx: mean(fit), nSamples: gs.length - nDropped, nDropped, pxPerCm: -p[6] };
+}
+
+export function predictGeometric(model, g) {
+  const s = project(model.p, g);
+  return [s[0] / model.screen[0], s[1] / model.screen[1]];
+}
+
+export function evaluateGeometric(model, gs, y) {
+  if (!gs.length) return null;
+  return mean(gs.map((g, i) => errPx(predictGeometric(model, g), y[i], model.screen)));
+}
