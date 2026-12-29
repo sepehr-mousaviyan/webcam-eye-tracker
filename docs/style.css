@@ -35,3 +35,8 @@ a { color: var(--accent); }
 #hud { position: absolute; top: 12px; left: 12px; display: flex; gap: 12px; align-items: center; padding: 6px 10px; border-radius: 8px; background: rgba(0, 0, 0, .45); font-size: 14px; cursor: default; }
 #hud button { padding: 4px 12px; font-size: 13px; }
 @media (prefers-reduced-motion: reduce) { #target.sampling { animation: none; } }
+fieldset.mode { border: 1px solid #3a3f47; border-radius: 8px; margin: 12px 0; padding: 10px 14px; display: grid; gap: 8px; }
+fieldset.mode label { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
+fieldset.mode label.inline { color: var(--muted); }
+fieldset.mode input[type=radio] { min-width: 0; }
+fieldset.mode input[type=number] { min-width: 0; width: 90px; }

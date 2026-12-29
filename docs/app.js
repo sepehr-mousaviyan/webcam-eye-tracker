@@ -1,6 +1,6 @@
 // In-browser webcam eye tracker: MediaPipe Face Landmarker -> features -> per-user ridge calibration.
 // Frames never leave the browser.
-import { FEATURES, evaluate, fitCalibration, landmarkFeatures, predict } from './tracker.js';
+import { FEATURES, evaluate, evaluateGeometric, fitCalibration, fitGeometric, geoFeatures, landmarkFeatures, predict, predictGeometric } from './tracker.js';
 
 const MP_VERSION = '1.5.0';
 const local = new URLSearchParams(location.search).has('vendor'); // tests: serve MediaPipe from ./vendor/
@@ -13,6 +13,14 @@ const CALIBRATION = [[0.08, 0.1], [0.5, 0.1], [0.92, 0.1], [0.08, 0.5], [0.5, 0.
   [0.29, 0.3], [0.71, 0.3], [0.29, 0.7], [0.71, 0.7]];
 const VALIDATION = [[0.2, 0.2], [0.8, 0.2], [0.5, 0.65], [0.2, 0.85], [0.8, 0.85]];
 const SETTLE_MS = 900, SAMPLE_MS = 1100, BLINK = 0.5;
+// Head-free mode: the 3x3 grid in three head positions, then held-out dots in a fourth.
+const GRID = CALIBRATION.slice(0, 9);
+const ROUNDS = [
+  'Sit centred, as you normally would.',
+  'Now move your head about a hand-width to the left, and keep it there.',
+  'Now move to the right and a little closer to the screen.',
+];
+const FREE_CHECK = 'Last round: sit however feels natural. These dots only measure accuracy.';
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -52,14 +60,16 @@ function frameLoop() {
       last = video.currentTime;
       const t = now();
       const res = state.landmarker.detectForVideo(video, performance.now());
-      let f = null, lm = null;
+      let f = null, lm = null, g = null;
       if (res.faceLandmarks.length) {
         lm = res.faceLandmarks[0];
         const blend = Object.fromEntries((res.faceBlendshapes[0]?.categories ?? []).map((c) => [c.categoryName, c.score]));
-        f = landmarkFeatures(lm, blend, res.facialTransformationMatrixes[0].data, video.videoWidth, video.videoHeight);
-        if (!FEATURES.every((k) => Number.isFinite(f[k]))) f = null;
+        const matrix = res.facialTransformationMatrixes[0].data;
+        f = landmarkFeatures(lm, blend, matrix, video.videoWidth, video.videoHeight);
+        g = geoFeatures(lm, blend, matrix, video.videoWidth, video.videoHeight);
+        if (!FEATURES.every((k) => Number.isFinite(f[k]))) f = g = null;
       }
-      state.onFrame?.(t, f, lm);
+      state.onFrame?.(t, f, lm, g);
     }
     requestAnimationFrame(tick);
   };
@@ -67,7 +77,7 @@ function frameLoop() {
 }
 
 function logRow(t, f, gaze = null, target = null) {
-  state.log.push({ t, phase: state.phase, f, gaze, target });
+  state.log.push({ t, phase: state.phase, mode: state.mode, f, gaze, target });
 }
 
 // ---- 1. setup ------------------------------------------------------------------------------
@@ -108,23 +118,42 @@ async function enterFullscreen() {
   }
 }
 
+const shuffle = (a) => a.map((v) => [Math.random(), v]).sort((p, q) => p[0] - q[0]).map((v) => v[1]);
+
+function sequence() {
+  if (state.mode === 'free') {
+    return [...ROUNDS.map((text, r) => ({ text, items: shuffle(GRID.map((p, i) => ({ kind: 'calibration', id: r * 100 + i, p }))) })),
+      { text: FREE_CHECK, items: shuffle(VALIDATION.map((p, i) => ({ kind: 'validation', id: 1000 + i, p }))) }];
+  }
+  return [{ text: 'Look at each dot until it disappears.',
+    items: shuffle([...CALIBRATION.map((p, i) => ({ kind: 'calibration', id: i, p })), ...VALIDATION.map((p, i) => ({ kind: 'validation', id: 1000 + i, p }))]) }];
+}
+
 async function calibrate() {
+  state.mode = document.querySelector('input[name=mode]:checked').value;
   show('calibration');
   state.phase = 'calibration';
   await enterFullscreen();
   const screen = [innerWidth, innerHeight];
-  const seq = [...CALIBRATION.map((p, i) => ({ kind: 'calibration', id: i, p })), ...VALIDATION.map((p, i) => ({ kind: 'validation', id: 100 + i, p }))]
-    .sort(() => Math.random() - 0.5);
   const samples = [];
   let current = null;
-  state.onFrame = (t, f) => {
+  state.onFrame = (t, f, lm, g) => {
     logRow(t, f, null, current);
-    if (current && f && f.blink <= BLINK) samples.push({ ...current, x: FEATURES.map((k) => f[k]) });
+    if (current && f && f.blink <= BLINK) samples.push({ ...current, x: FEATURES.map((k) => f[k]), g });
   };
   const dot = $('target');
-  $('calibration-hint').hidden = false;
-  await sleep(1500);
-  $('calibration-hint').hidden = true;
+  for (const round of sequence()) {
+    dot.hidden = true;
+    $('calibration-hint').textContent = round.text;
+    $('calibration-hint').hidden = false;
+    await sleep(state.mode === 'free' ? 3500 : 1500);
+    $('calibration-hint').hidden = true;
+    await calibrateRound(round.items, screen, dot, (item) => { current = item; });
+  }
+  await finishCalibration(samples, screen);
+}
+
+async function calibrateRound(seq, screen, dot, setCurrent) {
   for (const item of seq) {
     dot.classList.remove('sampling');
     dot.style.left = `${item.p[0] * screen[0]}px`;
@@ -132,11 +161,14 @@ async function calibrate() {
     dot.hidden = false;
     await sleep(SETTLE_MS);
     dot.classList.add('sampling');
-    current = item;
+    setCurrent(item);
     await sleep(SAMPLE_MS);
-    current = null;
+    setCurrent(null);
   }
-  dot.hidden = true;
+}
+
+async function finishCalibration(samples, screen) {
+  $('target').hidden = true;
   state.onFrame = null;
   show('result');
   $('btn-live').disabled = true;
@@ -146,23 +178,33 @@ async function calibrate() {
     return;
   }
   const cal = samples.filter((s) => s.kind === 'calibration'), val = samples.filter((s) => s.kind === 'validation');
+  const free = state.mode === 'free';
   try {
-    state.model = fitCalibration(cal.map((s) => s.x), cal.map((s) => s.p), cal.map((s) => s.id), screen);
+    if (free) {
+      const diagonal = parseFloat($('diagonal').value);
+      const pxPerCm = diagonal > 0 ? Math.hypot(window.screen.width, window.screen.height) / (diagonal * 2.54) : 40;
+      state.model = fitGeometric(cal.map((s) => s.g), cal.map((s) => s.p), cal.map((s) => s.id), screen, pxPerCm);
+    } else {
+      state.model = fitCalibration(cal.map((s) => s.x), cal.map((s) => s.p), cal.map((s) => s.id), screen);
+    }
   } catch (err) {
     status($('result-status'), `Calibration failed: ${err.message}. Calibrate again.`, 'bad');
     return;
   }
   state.model.screen = screen;
-  const heldOut = evaluate(state.model, val.map((s) => s.x), val.map((s) => s.p), screen);
-  const headline = heldOut ?? state.model.cvErrorPx;
+  const heldOut = free
+    ? evaluateGeometric(state.model, val.map((s) => s.g), val.map((s) => s.p))
+    : evaluate(state.model, val.map((s) => s.x), val.map((s) => s.p), screen);
+  const fitPx = free ? state.model.fitErrorPx : state.model.cvErrorPx;
+  const headline = heldOut ?? fitPx;
   const share = (100 * headline) / Math.hypot(...screen);
-  state.result = { heldOutPx: heldOut, cvPx: state.model.cvErrorPx, sharePct: share, nSamples: state.model.nSamples };
+  state.result = { mode: state.mode, heldOutPx: heldOut, fitPx, sharePct: share, nSamples: state.model.nSamples };
   status($('result-status'), `Typical error ${headline.toFixed(0)} px, ${share.toFixed(1)}% of the screen diagonal.` +
-    (share >= 12 ? ' That is coarse: improve lighting, sit closer, keep your head still, then calibrate again.' : ''),
+    (share >= 12 ? ` That is coarse: improve lighting, sit closer${free ? '' : ', keep your head still'}, then calibrate again.` : ''),
   share < 6 ? 'good' : share < 12 ? '' : 'bad');
   $('result-body').innerHTML = `<table>
-    <tr><th>Held-out dots (${VALIDATION.length})</th><td>${heldOut == null ? 'n/a' : `${heldOut.toFixed(0)} px`}</td></tr>
-    <tr><th>Cross-validated (${CALIBRATION.length} dots)</th><td>${state.model.cvErrorPx.toFixed(0)} px</td></tr>
+    <tr><th>Held-out dots (${VALIDATION.length}${free ? ', new head position' : ''})</th><td>${heldOut == null ? 'n/a' : `${heldOut.toFixed(0)} px`}</td></tr>
+    <tr><th>${free ? 'Fit (27 dots, 3 head positions)' : `Cross-validated (${CALIBRATION.length} dots)`}</th><td>${fitPx.toFixed(0)} px</td></tr>
     <tr><th>Samples used</th><td>${state.model.nSamples} (${state.model.nDropped} dropped as outliers)</td></tr></table>`;
   $('btn-live').disabled = false;
 }
@@ -175,8 +217,8 @@ async function live() {
   const dot = $('gaze-dot');
   let sx = null, sy = null, n = 0, t0 = performance.now();
   state.live = true;
-  state.onFrame = (t, f) => {
-    const g = f ? predict(state.model, FEATURES.map((k) => f[k])) : null;
+  state.onFrame = (t, f, lm, geo) => {
+    const g = !f ? null : state.mode === 'free' ? predictGeometric(state.model, geo) : predict(state.model, FEATURES.map((k) => f[k]));
     logRow(t, f, g);
     n++;
     if (g && f.blink <= BLINK) {
@@ -207,8 +249,8 @@ document.addEventListener('keydown', (e) => {
 function download() {
   const w = state.model?.screen?.[0] ?? innerWidth, h = state.model?.screen?.[1] ?? innerHeight;
   const cell = (v) => (v == null || !Number.isFinite(v) ? '' : +v.toPrecision(6));
-  const head = ['t_ms', 'phase', 'face_found', 'blink', 'gaze_x', 'gaze_y', 'gaze_x_px', 'gaze_y_px', 'target_x_px', 'target_y_px', ...FEATURES];
-  const rows = state.log.map((r) => [r.t.toFixed(1), r.phase, r.f ? 1 : 0, r.f ? +(r.f.blink > BLINK) : '',
+  const head = ['t_ms', 'mode', 'phase', 'face_found', 'blink', 'gaze_x', 'gaze_y', 'gaze_x_px', 'gaze_y_px', 'target_x_px', 'target_y_px', ...FEATURES];
+  const rows = state.log.map((r) => [r.t.toFixed(1), r.mode, r.phase, r.f ? 1 : 0, r.f ? +(r.f.blink > BLINK) : '',
     cell(r.gaze?.[0]), cell(r.gaze?.[1]), cell(r.gaze && r.gaze[0] * w), cell(r.gaze && r.gaze[1] * h),
     cell(r.target && r.target.p[0] * w), cell(r.target && r.target.p[1] * h), ...FEATURES.map((k) => cell(r.f?.[k]))].join(','));
   const a = document.createElement('a');

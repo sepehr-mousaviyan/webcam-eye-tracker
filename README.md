@@ -12,7 +12,12 @@ Started 2026-12-07 as a clean rewrite of [Video_based_eye_tracking](https://gith
 
 `docs/` holds a version that runs entirely in the browser: MediaPipe Face Landmarker (WebAssembly) for the landmark features and the same ridge calibration, ported to JavaScript. Webcam frames never leave the page. It is meant to be served by GitHub Pages at https://sepehr-mousaviyan.github.io/webcam-eye-tracker/.
 
-Same session as below (setup, 13 calibration dots plus 5 held-out dots, live dot), and a CSV download at the end. Differences from the Python app:
+Two modes, picked on the setup page:
+
+- **Head fixed** (chin rest): the same session as the Python app below (13 calibration dots plus 5 held-out dots), ridge regression from landmark features to the screen. Most accurate while the head does not move.
+- **Head free**: models the geometry instead of regressing it. The eye position (3D, from the iris and MediaPipe's head transform) and the gaze direction (head rotation times eye-in-head angles from the iris and eye-look scores) give a ray; it meets the screen plane, and an affine map turns that point into pixels. Calibration is the 3×3 grid in three head positions (centred, left, right and closer), and the 5 held-out dots come from a fourth, free position, so the reported error is for a head position the fit never saw. Ten parameters, fitted by Levenberg-Marquardt. Entering the screen diagonal gives it the right px/cm to start from. On simulated head movement (`tests/js/headfree.test.mjs`) it keeps a 36 px error on new head poses where the head-fixed regression reaches 121 px. TODO: measure on real people.
+
+A CSV download is available at the end. Differences from the Python app:
 
 - Landmark features only, like `serve --no-l2cs`. TODO: L2CS-Net in the browser via ONNX Runtime Web (the 96 MB network needs quantizing first).
 - Nothing is saved unless you press Download CSV.
