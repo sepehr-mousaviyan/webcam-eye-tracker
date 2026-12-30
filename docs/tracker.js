@@ -179,7 +179,8 @@ function project(p, g) {
   const [th, ph] = eyeAngles(p, g);
   const d = [Math.sin(th) * Math.cos(ph), Math.sin(ph), Math.cos(th) * Math.cos(ph)];
   const r = g.R.map((row) => row[0] * d[0] + row[1] * d[1] + row[2] * d[2]);
-  const s = r[2] > 1e-3 ? -g.E[2] / r[2] : 1e3;
+  if (r[2] < 0.1) return [NaN, NaN]; // ray almost parallel to the screen
+  const s = -g.E[2] / r[2];
   return [p[7] * (g.E[0] + s * r[0]) + p[9], p[8] * (g.E[1] + s * r[1]) + p[10]];
 }
 
@@ -190,15 +191,18 @@ function lstsq(rows, rhs) {
   return solve(a, b).map((v) => v[0]);
 }
 
+const ROBUST = 200;
+
 // Levenberg-Marquardt on pixel residuals plus a soft prior on the cm -> px scale.
 function levenberg(p, gs, ys, prior) {
   const res = (q) => {
     const out = [];
     gs.forEach((g, i) => {
-      const s = project(q, g);
+      const s = project(q, g).map((v) => (Number.isFinite(v) ? v : 1e5));
       // Eyes don't rotate past ~45 deg in the head; without this a weak signal can fit nonsense angles.
       const over = eyeAngles(q, g).reduce((t, a) => t + Math.max(0, Math.abs(a) - 0.8), 0);
-      out.push(s[0] - ys[i][0], s[1] - ys[i][1], 2000 * over);
+      // Robust: residuals beyond ~200 px count less, so a few bad frames can't drag the fit.
+      out.push(ROBUST * Math.asinh((s[0] - ys[i][0]) / ROBUST), ROBUST * Math.asinh((s[1] - ys[i][1]) / ROBUST), 2000 * over);
     });
     out.push(prior.w * (q[7] - prior.ax), prior.w * (q[8] - prior.ay));
     return out;
@@ -266,12 +270,31 @@ export function fitGeometric(gs, y, groups, screen, pxPerCm = 40, scaleKnown = f
   return { type: 'geometric', p, screen, fitErrorPx: mean(fit), nSamples: gs.length - nDropped, nDropped, pxPerCm: -p[7] };
 }
 
+// Viewport fractions, or null when the geometry gives nothing sensible (ray parallel to the
+// screen, or a point far off it).
 export function predictGeometric(model, g) {
   const s = project(model.p, g);
-  return [s[0] / model.screen[0], s[1] / model.screen[1]];
+  const f = [s[0] / model.screen[0], s[1] / model.screen[1]];
+  return f.every((v) => Number.isFinite(v) && v > -0.5 && v < 1.5) ? f : null;
 }
 
 export function evaluateGeometric(model, gs, y) {
   if (!gs.length) return null;
-  return mean(gs.map((g, i) => errPx(predictGeometric(model, g), y[i], model.screen)));
+  const clip = (v) => Math.min(1.5, Math.max(-0.5, Number.isFinite(v) ? v : 0.5));
+  return mean(gs.map((g, i) => errPx(project(model.p, g).map((v, k) => clip(v / model.screen[k])), y[i], model.screen)));
+}
+
+// ---- when to trust a frame -------------------------------------------------------------------
+// Measured on real frames (README, "Limits"): with a quarter of the face out of the picture
+// MediaPipe still reports a face, but the iris position is off by ~4 deg of gaze, so frames whose
+// landmarks reach the image border are dropped. Head angles beyond these are not trusted: the far
+// eye's iris starts to hide behind the nose and lids.
+export const LIMITS = { edge: 0.01, yaw: 35, pitch: 30 };
+
+export function untrackable(landmarks, f) {
+  if (!landmarks || !f) return 'no face';
+  const e = LIMITS.edge;
+  if (landmarks.some((p) => p.x < e || p.x > 1 - e || p.y < e || p.y > 1 - e)) return 'edge';
+  if (Math.abs(f.head_yaw) > LIMITS.yaw || Math.abs(f.head_pitch) > LIMITS.pitch) return 'turned';
+  return null;
 }

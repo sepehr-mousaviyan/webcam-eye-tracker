@@ -1,6 +1,6 @@
 // In-browser webcam eye tracker: MediaPipe Face Landmarker -> features -> per-user ridge calibration.
 // Frames never leave the browser.
-import { FEATURES, evaluate, evaluateGeometric, eyeAngles, fitCalibration, fitGeometric, geoFeatures, landmarkFeatures, predict, predictGeometric } from './tracker.js';
+import { FEATURES, evaluate, evaluateGeometric, eyeAngles, fitCalibration, fitGeometric, geoFeatures, landmarkFeatures, predict, predictGeometric, untrackable } from './tracker.js';
 
 const MP_VERSION = '1.5.0';
 const local = new URLSearchParams(location.search).has('vendor'); // tests: serve MediaPipe from ./vendor/
@@ -69,15 +69,25 @@ function frameLoop() {
         g = geoFeatures(lm, blend, matrix, video.videoWidth, video.videoHeight);
         if (!FEATURES.every((k) => Number.isFinite(f[k]))) f = g = null;
       }
-      state.onFrame?.(t, f, lm, g);
+      state.onFrame?.(t, f, lm, g, untrackable(lm, f));
     }
     requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
 }
 
-function logRow(t, f, gaze = null, target = null, g = null) {
-  state.log.push({ t, phase: state.phase, mode: state.mode, f, gaze, target, g });
+function logRow(t, f, gaze = null, target = null, g = null, why = null) {
+  state.log.push({ t, phase: state.phase, mode: state.mode, f, gaze, target, g, why });
+}
+
+const LOST_TEXT = {
+  'no face': 'Face lost. Come back into the camera view.',
+  edge: 'Your face is at the edge of the camera view. Move back toward the centre.',
+  turned: 'Head turned too far. Face the screen.',
+};
+function showLost(why) {
+  $('lost').textContent = LOST_TEXT[why] ?? '';
+  $('lost').hidden = !why;
 }
 
 // ---- 1. setup ------------------------------------------------------------------------------
@@ -137,9 +147,10 @@ async function calibrate(mode) {
   const screen = [innerWidth, innerHeight];
   const samples = [];
   let current = null;
-  state.onFrame = (t, f, lm, g) => {
-    logRow(t, f, null, current, g);
-    if (current && f && f.blink <= BLINK) samples.push({ ...current, x: FEATURES.map((k) => f[k]), g });
+  state.onFrame = (t, f, lm, g, why) => {
+    logRow(t, f, null, current, g, why);
+    showLost(why);
+    if (current && !why && f.blink <= BLINK) samples.push({ ...current, x: FEATURES.map((k) => f[k]), g });
   };
   const dot = $('target');
   for (const round of sequence()) {
@@ -149,7 +160,18 @@ async function calibrate(mode) {
     await sleep(state.mode === 'free' ? 3500 : 1500);
     $('calibration-hint').hidden = true;
     await calibrateRound(round.items, screen, dot, (item) => { current = item; });
+    // Dots where the face was lost or turned away get one more go.
+    const missed = round.items.filter((item) => samples.filter((s) => s.id === item.id).length < 4);
+    if (missed.length) {
+      dot.hidden = true;
+      $('calibration-hint').textContent = `${missed.length} dot${missed.length > 1 ? 's' : ''} again: your face wasn't tracked there.`;
+      $('calibration-hint').hidden = false;
+      await sleep(1500);
+      $('calibration-hint').hidden = true;
+      await calibrateRound(missed, screen, dot, (item) => { current = item; });
+    }
   }
+  showLost(null);
   await finishCalibration(samples, screen);
 }
 
@@ -218,25 +240,37 @@ async function live() {
   state.phase = 'live';
   await enterFullscreen();
   const dot = $('gaze-dot');
-  let sx = null, sy = null, n = 0, t0 = performance.now();
+  let sx = null, sy = null, n = 0, t0 = performance.now(), lostAt = null, warm = 0;
   state.live = true;
-  state.onFrame = (t, f, lm, geo) => {
-    const g = !f ? null : state.mode === 'free' ? predictGeometric(state.model, geo) : predict(state.model, FEATURES.map((k) => f[k]));
-    logRow(t, f, g, null, geo);
+  state.onFrame = (t, f, lm, geo, why) => {
+    const g = why ? null : state.mode === 'free' ? predictGeometric(state.model, geo) : predict(state.model, FEATURES.map((k) => f[k]));
+    logRow(t, f, g, null, geo, why);
     n++;
     if (state.debug) $('debug').textContent = debugText(f, geo, g);
+    // Lost: hide the dot and forget the smoothed position, so nothing stale is shown. Back: skip a
+    // few frames while the landmarks settle, then start fresh. No recalibration needed.
+    if (why) {
+      lostAt ??= performance.now();
+      if (performance.now() - lostAt > 200) { sx = sy = null; showLost(why); }
+      warm = 0;
+    } else if (lostAt != null && ++warm < 4) {
+      return;
+    } else {
+      lostAt = null;
+      showLost(null);
+    }
     if (g && f.blink <= BLINK) {
       sx = sx == null ? g[0] : 0.6 * sx + 0.4 * g[0]; // display smoothing only; the log is raw
       sy = sy == null ? g[1] : 0.6 * sy + 0.4 * g[1];
       dot.style.left = `${Math.min(1, Math.max(0, sx)) * innerWidth}px`;
       dot.style.top = `${Math.min(1, Math.max(0, sy)) * innerHeight}px`;
     }
-    dot.classList.toggle('lost', !f);
     dot.hidden = !state.showDot || sx == null;
-    $('hud-text').textContent = `${(n / ((performance.now() - t0) / 1000)).toFixed(0)} fps${f ? '' : ' · no face'}`;
+    $('hud-text').textContent = `${(n / ((performance.now() - t0) / 1000)).toFixed(0)} fps`;
   };
   while (state.live) await sleep(100);
   state.onFrame = null;
+  showLost(null);
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   show('result');
   status($('result-status'), `Stopped. ${state.log.filter((r) => r.phase === 'live').length} live frames recorded.`);
@@ -284,7 +318,7 @@ function downloadLog() {
     target: r.target && { kind: r.target.kind, id: r.target.id, p: r.target.p },
     f: r.f && Object.fromEntries(Object.entries(r.f).map(([k, v]) => [k, round(v)])),
     g: r.g && { E: r.g.E.map(round), R: r.g.R.map((row) => row.map(round)), u: round(r.g.u), v: round(r.g.v), lookH: round(r.g.lookH), lookV: round(r.g.lookV), lid: round(r.g.lid), blink: round(r.g.blink) },
-    gaze: r.gaze && r.gaze.map(round),
+    gaze: r.gaze && r.gaze.map(round), why: r.why,
   }));
   const meta = {
     version: 1, created: new Date().toISOString(), viewport: [innerWidth, innerHeight], screen: [window.screen.width, window.screen.height],

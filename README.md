@@ -27,6 +27,23 @@ A CSV download is available at the end. Differences from the Python app:
 
 The JavaScript features and calibration match the Python ones to within 1e-6 on real frames (`tests/js/` covers the calibration).
 
+### Limits of the online version
+
+When the face leaves the camera view, reaches its edge, or turns too far, the dot disappears and a banner says why. Nothing stale is shown. When the face comes back, tracking resumes after a few frames with the same calibration. During calibration, frames like that are skipped, and any dot that ends up with too few samples is shown again.
+
+Measured on real webcam frames (MediaPipe Face Landmarker, 640×480):
+
+| Movement | What happens |
+| --- | --- |
+| Roll (head tilt) | Tracked to 60°; iris position shifts by under 0.01 eye widths (about 1.5° of gaze) |
+| Distance | Tracked to about 90 cm; lost beyond about 120 cm. Iris noise grows with distance (about 1 to 2° extra at 60 to 90 cm) |
+| Leaving the frame | With a quarter of the face out, MediaPipe still finds it but the iris is off by about 4°; at 40% out the face is lost. Frames whose landmarks touch the image border are dropped |
+| Yaw / pitch | Frames beyond 35° yaw or 30° pitch are dropped (a conservative gate, not measured: the far eye's iris starts to hide) |
+
+Simulated head-free error on head poses outside the three calibration positions (`tests/js/headfree.test.mjs`, 1440×900 screen, 25 px at the calibration pose): yaw ±20° about 35 px, ±30° 50 to 60 px; pitch 15° up 30 px, 25° down about 95 px; roll ±30° about 55 px; sideways ±15 cm about 55 px; distance 35 to 85 cm 25 to 50 px. The simulation leaves out landmark noise at extreme poses, so real errors grow faster near the gates.
+
+Not covered: glasses glare, dim or uneven light, motion blur from fast movement, and more than one face in view (the tracker follows one).
+
 ## Quick start
 
 ```bash

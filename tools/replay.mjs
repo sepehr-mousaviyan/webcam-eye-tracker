@@ -1,7 +1,7 @@
 // Refit both modes from a session log saved by the web app ("Download session log").
 // usage: node tools/replay.mjs eye-tracker-log-....json
 import { readFileSync } from 'node:fs';
-import { FEATURES, evaluate, evaluateGeometric, fitCalibration, fitGeometric, predict, predictGeometric } from '../docs/tracker.js';
+import { FEATURES, evaluate, evaluateGeometric, fitCalibration, fitGeometric } from '../docs/tracker.js';
 
 const { meta, rows } = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const screen = meta.viewport;
@@ -35,12 +35,8 @@ runs.forEach((run, k) => {
       console.log(`  leave head position ${out + 1} out: head-fixed ${px(evaluate(a, X(te), Y(te), screen))}, head-free ${px(evaluateGeometric(b, te.map((r) => r.g), Y(te)))}`);
     }
   }
-  const err = (m, r, pred) => Math.hypot((pred[0] - r.target.p[0]) * screen[0], (pred[1] - r.target.p[1]) * screen[1]);
-  const worst = val.map((r) => [r.target.id, err(free, r, predictGeometric(free, r.g)), err(fixed, r, predict(fixed, FEATURES.map((f) => r.f[f])))]);
-  const byDot = {};
-  worst.forEach(([id, a, b]) => { (byDot[id] ??= []).push([a, b]); });
-  for (const [id, v] of Object.entries(byDot)) {
-    const m = (i) => v.reduce((t, x) => t + x[i], 0) / v.length;
-    console.log(`  held-out dot ${id}: head-free ${px(m(0))}, head-fixed ${px(m(1))}`);
+  for (const id of [...new Set(val.map((r) => r.target.id))]) {
+    const d = val.filter((r) => r.target.id === id);
+    console.log(`  held-out dot ${id}: head-free ${px(evaluateGeometric(free, d.map((r) => r.g), Y(d)))}, head-fixed ${px(evaluate(fixed, X(d), Y(d), screen))}`);
   }
 });
