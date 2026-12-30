@@ -2,6 +2,7 @@
 // Pure functions: no DOM, no MediaPipe, so they run (and are tested) under Node too.
 
 const R_OUTER = 33, R_INNER = 133, L_INNER = 362, L_OUTER = 263, R_IRIS = 468, L_IRIS = 473;
+const R_UPPER = 159, R_LOWER = 145, L_UPPER = 386, L_LOWER = 374;
 
 export const FEATURES = [
   'iris_r_u', 'iris_r_v', 'iris_l_u', 'iris_l_v', 'look_h', 'look_v',
@@ -152,6 +153,10 @@ export function geoFeatures(landmarks, blend, matrix, w, h) {
   const depth = Math.abs(m[2][3]);
   const ix = ((landmarks[R_IRIS].x + landmarks[L_IRIS].x) / 2) * w, iy = ((landmarks[R_IRIS].y + landmarks[L_IRIS].y) / 2) * h;
   const base = landmarkFeatures(landmarks, blend, matrix, w, h);
+  const p = (i) => [landmarks[i].x * w, landmarks[i].y * h];
+  const dist = (a, b) => Math.hypot(p(a)[0] - p(b)[0], p(a)[1] - p(b)[1]);
+  // Eyelid opening per eye width: the lids follow vertical gaze, which the iris alone shows poorly.
+  const lid = 0.5 * (dist(R_UPPER, R_LOWER) / dist(R_OUTER, R_INNER) + dist(L_UPPER, L_LOWER) / dist(L_INNER, L_OUTER));
   return {
     E: [((ix - w / 2) / f) * depth, (-(iy - h / 2) / f) * depth, m[2][3]],
     R,
@@ -159,18 +164,24 @@ export function geoFeatures(landmarks, blend, matrix, w, h) {
     v: (base.iris_r_v + base.iris_l_v) / 2,
     lookH: base.look_h,
     lookV: base.look_v,
+    lid,
     blink: base.blink,
   };
 }
 
-// p: [h0, h1, h2, v0, v1, v2, ax, ay, cx, cy]. Returns screen pixels.
+// Eye-in-head angles (radians) from p: [h0, h1, h2, v0, v1, v2, v3, ax, ay, cx, cy].
+export function eyeAngles(p, g) {
+  return [p[0] * g.u + p[1] * g.lookH + p[2], p[3] * g.v + p[4] * g.lookV + p[5] * (g.lid ?? 0) + p[6]];
+}
+
+// Returns screen pixels.
 function project(p, g) {
-  const th = p[0] * g.u + p[1] * g.lookH + p[2];
-  const ph = p[3] * g.v + p[4] * g.lookV + p[5];
+  const [th, ph] = eyeAngles(p, g);
   const d = [Math.sin(th) * Math.cos(ph), Math.sin(ph), Math.cos(th) * Math.cos(ph)];
   const r = g.R.map((row) => row[0] * d[0] + row[1] * d[1] + row[2] * d[2]);
-  const s = r[2] > 1e-3 ? -g.E[2] / r[2] : 1e3;
-  return [p[6] * (g.E[0] + s * r[0]) + p[8], p[7] * (g.E[1] + s * r[1]) + p[9]];
+  if (r[2] < 0.1) return [NaN, NaN]; // ray almost parallel to the screen
+  const s = -g.E[2] / r[2];
+  return [p[7] * (g.E[0] + s * r[0]) + p[9], p[8] * (g.E[1] + s * r[1]) + p[10]];
 }
 
 function lstsq(rows, rhs) {
@@ -180,12 +191,20 @@ function lstsq(rows, rhs) {
   return solve(a, b).map((v) => v[0]);
 }
 
+const ROBUST = 200;
+
 // Levenberg-Marquardt on pixel residuals plus a soft prior on the cm -> px scale.
 function levenberg(p, gs, ys, prior) {
   const res = (q) => {
     const out = [];
-    gs.forEach((g, i) => { const s = project(q, g); out.push(s[0] - ys[i][0], s[1] - ys[i][1]); });
-    out.push(prior.w * (q[6] - prior.ax), prior.w * (q[7] - prior.ay));
+    gs.forEach((g, i) => {
+      const s = project(q, g).map((v) => (Number.isFinite(v) ? v : 1e5));
+      // Eyes don't rotate past ~45 deg in the head; without this a weak signal can fit nonsense angles.
+      const over = eyeAngles(q, g).reduce((t, a) => t + Math.max(0, Math.abs(a) - 0.8), 0);
+      // Robust: residuals beyond ~200 px count less, so a few bad frames can't drag the fit.
+      out.push(ROBUST * Math.asinh((s[0] - ys[i][0]) / ROBUST), ROBUST * Math.asinh((s[1] - ys[i][1]) / ROBUST), 2000 * over);
+    });
+    out.push(prior.w * (q[7] - prior.ax), prior.w * (q[8] - prior.ay));
     return out;
   };
   let r = res(p), cost = r.reduce((s, v) => s + v * v, 0), lam = 1e-3;
@@ -215,7 +234,7 @@ function levenberg(p, gs, ys, prior) {
 }
 
 // gs: geoFeatures per sample, y: [[fx, fy]] viewport fractions, screen: [w, h] px, pxPerCm: px per cm guess.
-export function fitGeometric(gs, y, groups, screen, pxPerCm = 40) {
+export function fitGeometric(gs, y, groups, screen, pxPerCm = 40, scaleKnown = false) {
   const nTargets = new Set(groups).size;
   if (nTargets < 5) throw new Error(`need samples from at least 5 targets, got ${nTargets}`);
   const ys = y.map((t) => [t[0] * screen[0], t[1] * screen[1]]);
@@ -228,15 +247,16 @@ export function fitGeometric(gs, y, groups, screen, pxPerCm = 40) {
     gs.forEach((g, i) => {
       const D = Math.abs(g.E[2]);
       const head = g.R[axis][2] / g.R[2][2];
-      const [f1, f2] = axis ? [g.v, g.lookV] : [g.u, g.lookH];
-      rows.push([a * D * f1, a * D * f2, a * D, 1]);
+      const fs = axis ? [g.v, g.lookV, g.lid ?? 0] : [g.u, g.lookH];
+      rows.push([...fs.map((f) => a * D * f), a * D, 1]);
       rhs.push(ys[i][axis] - a * (g.E[axis] + D * head));
     });
     return lstsq(rows, rhs);
   };
-  const [h0, h1, h2, cx] = init(0), [v0, v1, v2, cy] = init(1);
-  const prior = { ax, ay, w: 50 / (0.5 * pxPerCm) }; // scale may drift ~50% before costing a 50 px residual
-  let p = levenberg([h0, h1, h2, v0, v1, v2, ax, ay, cx, cy], gs, ys, prior);
+  const [h0, h1, h2, cx] = init(0), [v0, v1, v2, v3, cy] = init(1);
+  // The scale may drift ~15% (screen size given) or ~50% (guessed) before it costs a 50 px residual.
+  const prior = { ax, ay, w: 50 / ((scaleKnown ? 0.15 : 0.5) * pxPerCm) };
+  let p = levenberg([h0, h1, h2, v0, v1, v2, v3, ax, ay, cx, cy], gs, ys, prior);
   // One outlier pass, as in the head-fixed fit.
   const err = gs.map((g, i) => errPx(project(p, g).map((v, k) => v / screen[k]), y[i], screen));
   const med = median(err), mad = median(err.map((e) => Math.abs(e - med))) || 1e-9;
@@ -247,15 +267,34 @@ export function fitGeometric(gs, y, groups, screen, pxPerCm = 40) {
     p = levenberg(p, gs.filter((_, i) => keep[i]), ys.filter((_, i) => keep[i]), prior);
   }
   const fit = gs.map((g, i) => errPx(project(p, g).map((v, k) => v / screen[k]), y[i], screen)).filter((_, i) => keep[i]);
-  return { type: 'geometric', p, screen, fitErrorPx: mean(fit), nSamples: gs.length - nDropped, nDropped, pxPerCm: -p[6] };
+  return { type: 'geometric', p, screen, fitErrorPx: mean(fit), nSamples: gs.length - nDropped, nDropped, pxPerCm: -p[7] };
 }
 
+// Viewport fractions, or null when the geometry gives nothing sensible (ray parallel to the
+// screen, or a point far off it).
 export function predictGeometric(model, g) {
   const s = project(model.p, g);
-  return [s[0] / model.screen[0], s[1] / model.screen[1]];
+  const f = [s[0] / model.screen[0], s[1] / model.screen[1]];
+  return f.every((v) => Number.isFinite(v) && v > -0.5 && v < 1.5) ? f : null;
 }
 
 export function evaluateGeometric(model, gs, y) {
   if (!gs.length) return null;
-  return mean(gs.map((g, i) => errPx(predictGeometric(model, g), y[i], model.screen)));
+  const clip = (v) => Math.min(1.5, Math.max(-0.5, Number.isFinite(v) ? v : 0.5));
+  return mean(gs.map((g, i) => errPx(project(model.p, g).map((v, k) => clip(v / model.screen[k])), y[i], model.screen)));
+}
+
+// ---- when to trust a frame -------------------------------------------------------------------
+// Measured on real frames (README, "Limits"): with a quarter of the face out of the picture
+// MediaPipe still reports a face, but the iris position is off by ~4 deg of gaze, so frames whose
+// landmarks reach the image border are dropped. Head angles beyond these are not trusted: the far
+// eye's iris starts to hide behind the nose and lids.
+export const LIMITS = { edge: 0.01, yaw: 35, pitch: 30 };
+
+export function untrackable(landmarks, f) {
+  if (!landmarks || !f) return 'no face';
+  const e = LIMITS.edge;
+  if (landmarks.some((p) => p.x < e || p.x > 1 - e || p.y < e || p.y > 1 - e)) return 'edge';
+  if (Math.abs(f.head_yaw) > LIMITS.yaw || Math.abs(f.head_pitch) > LIMITS.pitch) return 'turned';
+  return null;
 }

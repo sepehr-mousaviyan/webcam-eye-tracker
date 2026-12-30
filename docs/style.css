@@ -35,8 +35,10 @@ a { color: var(--accent); }
 #hud { position: absolute; top: 12px; left: 12px; display: flex; gap: 12px; align-items: center; padding: 6px 10px; border-radius: 8px; background: rgba(0, 0, 0, .45); font-size: 14px; cursor: default; }
 #hud button { padding: 4px 12px; font-size: 13px; }
 @media (prefers-reduced-motion: reduce) { #target.sampling { animation: none; } }
-fieldset.mode { border: 1px solid #3a3f47; border-radius: 8px; margin: 12px 0; padding: 10px 14px; display: grid; gap: 8px; }
-fieldset.mode label { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
-fieldset.mode label.inline { color: var(--muted); }
-fieldset.mode input[type=radio] { min-width: 0; }
-fieldset.mode input[type=number] { min-width: 0; width: 90px; }
+.modes { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 8px; }
+.mode-card { flex: 1 1 300px; background: var(--panel); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.mode-card p { margin: 0; color: var(--muted); }
+.mode-card button { align-self: flex-start; }
+.mode-card input { min-width: 0; width: 100px; }
+#debug { position: absolute; top: 56px; left: 12px; margin: 0; padding: 8px 10px; border-radius: 8px; background: rgba(0, 0, 0, .55); font: 12px/1.4 ui-monospace, Menlo, monospace; color: #ddd; }
+.lost-banner { position: fixed; top: 40%; left: 50%; transform: translateX(-50%); margin: 0; padding: 12px 20px; border-radius: 8px; background: rgba(255, 107, 107, .9); color: #fff; font-weight: 600; z-index: 10; }
